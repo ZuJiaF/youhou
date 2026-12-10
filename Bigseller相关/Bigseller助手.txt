@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bigseller助手
 // @namespace    http://tampermonkey.net/
-// @version      0.17.82
+// @version      0.17.83
 // @match        *://www.bigseller.pro/web/order/index.htm*
 // @match        *://www.bigseller.com/web/order/index.htm*
 // @match        *://www.bigseller.pro/web/inventory/warehouseInventory.htm*
@@ -90,6 +90,19 @@
     const packageWarehouseMap = {}; // packageNo → warehouseName
     const packageOrderMap = {};     // packageNo → platformOrderId
 
+    function swapDebug(stage, details) {
+        console.log('[debug][2026-12-10][换货诊断]', stage, JSON.stringify(details));
+    }
+    if (location.pathname.includes('/web/order/')) {
+        swapDebug('诊断启动', { version: '0.17.83' });
+        setTimeout(() => swapDebug('页面快照', {
+            orderCells: document.querySelectorAll('td.odn_el').length,
+            packageBlocks: document.querySelectorAll('.list_items_out').length,
+            knownPackages: Object.keys(packageOrderMap).length,
+            buttons: document.querySelectorAll('.c_order_swap_btn').length
+        }), 3500);
+    }
+
     // 拦截 XMLHttpRequest 获取订单列表中的仓库信息（页面用 axios/XHR）
     const origXhrOpen = XMLHttpRequest.prototype.open;
     const origXhrSend = XMLHttpRequest.prototype.send;
@@ -102,6 +115,16 @@
             try {
                 if (this._url && this._url.includes('/api/v1/order/new/pageList.json')) {
                     const json = JSON.parse(this.responseText);
+                    const rows = json?.data?.page?.rows;
+                    swapDebug('订单列表返回', {
+                        status: this.status, code: json?.code, rows: Array.isArray(rows) ? rows.length : null,
+                        warehouseListSize: warehouseList.length,
+                        sample: Array.isArray(rows) ? rows.slice(0, 5).map(row => ({
+                            packageSuffix: String(row?.packageNo || '').slice(-4),
+                            hasOrderNo: !!row?.platformOrderId, hasWarehouseName: !!row?.shipmentWarehouse,
+                            hasWarehouseId: row?.warehouseId != null
+                        })) : []
+                    });
                     if (json.code === 0 && json.data?.page?.rows?.length) {
                         json.data.page.rows.forEach(order => {
                             const whName = order.shipmentWarehouse
@@ -116,7 +139,7 @@
                         setTimeout(injectCostLabels, 800);
                     }
                 }
-            } catch (e) {}
+            } catch (e) { swapDebug('订单列表处理异常', { error: e.name, status: this.status }); }
         });
         return origXhrSend.apply(this, args);
     };
@@ -124,9 +147,13 @@
     // 在包裹号右边注入仓库标签和换货按钮
     function injectOrderUI() {
         const packageSpans = document.querySelectorAll('div.list_items_out > div > div.lt > div > div > span');
+        let withWarehouse = 0;
+        let withOrder = 0;
         packageSpans.forEach(span => {
             const text = span.innerText.trim().replace(/^#\s*/, '');
+            if (packageOrderMap[text]) withOrder++;
             if (!text || !packageWarehouseMap[text]) return;
+            withWarehouse++;
             const parent = span.parentElement;
             // 注入仓库标签
             if (!parent.querySelector('.c_wh_tag')) {
@@ -144,12 +171,15 @@
                 btn.style.cssText = STYLE;
                 btn.onclick = () => {
                     const orderNo = packageOrderMap[text];
+                    swapDebug('点击单笔换货', { packageSuffix: text.slice(-4), hasOrderNo: !!orderNo });
                     if (orderNo) showOrderSwapModal(orderNo);
                     else alert('未找到订单号');
                 };
                 parent.appendChild(btn);
             }
         });
+        swapDebug('单笔按钮扫描', { candidates: packageSpans.length, withOrder, withWarehouse,
+            buttons: document.querySelectorAll('.c_order_swap_btn').length });
     }
 
     // GM_xmlhttpRequest 封装为 Promise
@@ -191,9 +221,10 @@
     async function querySwapRecords(orderNos) {
         try {
             const json = await gmFetch(CLOUD_BASE + '/getSwapRecords', { orderNos });
+            swapDebug('记录查询返回', { code: json.code, records: Array.isArray(json.data) ? json.data.length : null });
             if (json.code === 200) return json.data;
             return [];
-        } catch (e) { console.log('[Bigseller助手] 查询换货记录失败:', e.message || e); return []; }
+        } catch (e) { swapDebug('记录查询异常', { error: e?.name || '请求失败' }); console.log('[Bigseller助手] 查询换货记录失败:', e.message || e); return []; }
     }
 
     // 通过库存接口查询SKU信息
@@ -1127,6 +1158,9 @@
         const orderSpans = document.querySelectorAll('td.odn_el div.copy_txt_box > div > span');
         const orderNos = [];
         orderSpans.forEach(span => { const no = span.innerText.trim(); if (no && /^\d+$/.test(no)) orderNos.push(no); });
+        swapDebug('回显订单筛选', { candidates: orderSpans.length, accepted: orderNos.length,
+            skippedSuffixes: Array.from(orderSpans, span => span.innerText.trim())
+                .filter(no => /^[a-z0-9-]+$/i.test(no) && /[a-z]/i.test(no)).slice(0, 5).map(no => no.slice(-4)) });
         if (!orderNos.length) return;
         const records = await querySwapRecords(orderNos);
         if (!records.length) return;
@@ -1216,9 +1250,11 @@
             }
         });
         if (matched === 0 && records.length > 0 && _swapRetryCount < 5) {
+            swapDebug('回显准备重试', { records: records.length, retry: _swapRetryCount + 1 });
             _swapRetryCount++;
             setTimeout(loadSwapRecordsForPage, _swapRetryCount * 1000);
         } else if (matched > 0) { _swapRetryCount = 0; }
+        swapDebug('回显扫描结束', { matched, tags: document.querySelectorAll('.c_swap_tag').length });
     }
 
     // 初始化
