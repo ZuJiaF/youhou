@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bigseller助手
 // @namespace    http://tampermonkey.net/
-// @version      0.17.83
+// @version      0.17.84
 // @match        *://www.bigseller.pro/web/order/index.htm*
 // @match        *://www.bigseller.com/web/order/index.htm*
 // @match        *://www.bigseller.pro/web/inventory/warehouseInventory.htm*
@@ -94,7 +94,7 @@
         console.log('[debug][2026-12-10][换货诊断]', stage, JSON.stringify(details));
     }
     if (location.pathname.includes('/web/order/')) {
-        swapDebug('诊断启动', { version: '0.17.83' });
+        swapDebug('诊断启动', { version: '0.17.84' });
         setTimeout(() => swapDebug('页面快照', {
             orderCells: document.querySelectorAll('td.odn_el').length,
             packageBlocks: document.querySelectorAll('.list_items_out').length,
@@ -144,6 +144,22 @@
         return origXhrSend.apply(this, args);
     };
 
+    function isPlatformOrderNo(value) {
+        return /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(value);
+    }
+
+    function currentPackageOrder(span, packageNo) {
+        const cells = span.closest('.list_items_out')?.querySelectorAll('td.odn_el') || [];
+        const visible = new Set();
+        for (const cell of cells) {
+            const value = cell.querySelector('div.copy_txt_box > div > span')?.innerText.trim();
+            if (value && isPlatformOrderNo(value)) visible.add(value);
+        }
+        if (visible.size === 1) return visible.values().next().value;
+        const cached = packageOrderMap[packageNo];
+        return !visible.size || visible.has(cached) ? cached : null;
+    }
+
     // 在包裹号右边注入仓库标签和换货按钮
     function injectOrderUI() {
         const packageSpans = document.querySelectorAll('div.list_items_out > div > div.lt > div > div > span');
@@ -151,12 +167,16 @@
         let withOrder = 0;
         packageSpans.forEach(span => {
             const text = span.innerText.trim().replace(/^#\s*/, '');
-            if (packageOrderMap[text]) withOrder++;
-            if (!text || !packageWarehouseMap[text]) return;
-            withWarehouse++;
+            if (!/^BS[A-Z0-9]+$/i.test(text) && !packageOrderMap[text] && !packageWarehouseMap[text]) return;
+            const currentOrder = currentPackageOrder(span, text);
+            if (currentOrder) {
+                packageOrderMap[text] = currentOrder;
+                withOrder++;
+            }
+            if (packageWarehouseMap[text]) withWarehouse++;
             const parent = span.parentElement;
             // 注入仓库标签
-            if (!parent.querySelector('.c_wh_tag')) {
+            if (packageWarehouseMap[text] && !parent.querySelector('.c_wh_tag')) {
                 const tag = document.createElement('span');
                 tag.className = 'c_wh_tag';
                 tag.innerText = packageWarehouseMap[text];
@@ -164,15 +184,16 @@
                 parent.insertBefore(tag, span.nextSibling);
             }
             // 注入换货按钮
-            if (!parent.querySelector('.c_order_swap_btn')) {
+            if (currentOrder && !parent.querySelector('.c_order_swap_btn')) {
                 const btn = document.createElement('button');
                 btn.className = 'c_order_swap_btn';
                 btn.innerText = '换货';
                 btn.style.cssText = STYLE;
                 btn.onclick = () => {
-                    const orderNo = packageOrderMap[text];
+                    const packageNo = span.innerText.trim().replace(/^#\s*/, '');
+                    const orderNo = currentPackageOrder(span, packageNo);
                     swapDebug('点击单笔换货', { packageSuffix: text.slice(-4), hasOrderNo: !!orderNo });
-                    if (orderNo) showOrderSwapModal(orderNo);
+                    if (orderNo) showOrderSwapModal(orderNo, packageNo);
                     else alert('未找到订单号');
                 };
                 parent.appendChild(btn);
@@ -385,7 +406,7 @@
     }
 
     // ========== 订单级换货弹窗 ==========
-    async function showOrderSwapModal(orderNo) {
+    async function showOrderSwapModal(orderNo, packageNo) {
         const old = document.getElementById('c_swap_modal');
         if (old) old.remove();
 
@@ -397,7 +418,9 @@
         });
         const orderJson = await orderResp.json();
         if (orderJson.code !== 0 || !orderJson.data?.page?.rows?.length) { alert('未找到订单'); return; }
-        const orderRow = orderJson.data.page.rows[0];
+        const orderRow = orderJson.data.page.rows.find(row =>
+            String(row.platformOrderId) === String(orderNo) && row.packageNo === packageNo);
+        if (!orderRow) { alert('搜索结果与当前订单、包裹不匹配，请刷新后重试'); return; }
         // 检查订单状态，只有当前页面对应状态的订单才能换货
         const pageState = getPageOrderState();
         if (orderRow.state && orderRow.state !== pageState) {
@@ -1097,7 +1120,7 @@
             const row = cb.closest('tr');
             if (!row) return;
             const oSpan = row.querySelector('td.odn_el div.copy_txt_box > div > span');
-            if (oSpan) { const no = oSpan.innerText.trim(); if (no && /^\d+$/.test(no)) checkedOrderNos.push(no); }
+            if (oSpan) { const no = oSpan.innerText.trim(); if (isPlatformOrderNo(no)) checkedOrderNos.push(no); }
         });
         if (!checkedOrderNos.length) { alert('未勾选任何订单'); return; }
         const records = await querySwapRecords(checkedOrderNos);
@@ -1155,12 +1178,13 @@
     // 页面加载时从云端查询换货记录并注入显示
     let _swapRetryCount = 0;
     async function loadSwapRecordsForPage() {
-        const orderSpans = document.querySelectorAll('td.odn_el div.copy_txt_box > div > span');
+        const orderSpans = Array.from(document.querySelectorAll('td.odn_el'), cell =>
+            cell.querySelector('div.copy_txt_box > div > span')).filter(Boolean);
         const orderNos = [];
-        orderSpans.forEach(span => { const no = span.innerText.trim(); if (no && /^\d+$/.test(no)) orderNos.push(no); });
+        orderSpans.forEach(span => { const no = span.innerText.trim(); if (isPlatformOrderNo(no)) orderNos.push(no); });
         swapDebug('回显订单筛选', { candidates: orderSpans.length, accepted: orderNos.length,
             skippedSuffixes: Array.from(orderSpans, span => span.innerText.trim())
-                .filter(no => /^[a-z0-9-]+$/i.test(no) && /[a-z]/i.test(no)).slice(0, 5).map(no => no.slice(-4)) });
+                .filter(no => !isPlatformOrderNo(no)).slice(0, 5).map(no => no.slice(-4)) });
         if (!orderNos.length) return;
         const records = await querySwapRecords(orderNos);
         if (!records.length) return;
