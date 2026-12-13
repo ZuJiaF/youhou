@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bigseller助手
 // @namespace    http://tampermonkey.net/
-// @version      0.17.84
+// @version      0.17.85
 // @match        *://www.bigseller.pro/web/order/index.htm*
 // @match        *://www.bigseller.com/web/order/index.htm*
 // @match        *://www.bigseller.pro/web/inventory/warehouseInventory.htm*
@@ -204,7 +204,7 @@
     }
 
     // GM_xmlhttpRequest 封装为 Promise
-    function gmFetch(url, data) {
+    function gmFetch(url, data, timeout = 0) {
         return new Promise((resolve, reject) => {
             console.log('[Bigseller助手][gmFetch] 发送请求:', url, JSON.stringify(data).substring(0, 200));
             GM_xmlhttpRequest({
@@ -212,7 +212,9 @@
                 url,
                 headers: { 'Content-Type': 'application/json' },
                 data: JSON.stringify(data),
+                ...(timeout ? { timeout, ontimeout: () => reject(Error('查询超时')), onabort: () => reject(Error('查询中断')) } : {}),
                 onload: (resp) => {
+                    if (timeout && (resp.status < 200 || resp.status >= 300)) return reject(Error('请求失败'));
                     console.log('[Bigseller助手][gmFetch] 响应状态:', resp.status, '内容:', resp.responseText.substring(0, 500));
                     try { resolve(JSON.parse(resp.responseText)); }
                     catch (e) { console.error('[Bigseller助手][gmFetch] JSON解析失败:', resp.responseText.substring(0, 200)); reject(e); }
@@ -241,11 +243,11 @@
     }
     async function querySwapRecords(orderNos) {
         try {
-            const json = await gmFetch(CLOUD_BASE + '/getSwapRecords', { orderNos });
+            const json = await gmFetch(CLOUD_BASE + '/getSwapRecords', { orderNos }, 20000);
             swapDebug('记录查询返回', { code: json.code, records: Array.isArray(json.data) ? json.data.length : null });
-            if (json.code === 200) return json.data;
-            return [];
-        } catch (e) { swapDebug('记录查询异常', { error: e?.name || '请求失败' }); console.log('[Bigseller助手] 查询换货记录失败:', e.message || e); return []; }
+            if (json.code === 200 && Array.isArray(json.data)) return json.data;
+        } catch (e) { swapDebug('记录查询异常', { error: e?.name || '请求失败' }); }
+        return null;
     }
 
     // 通过库存接口查询SKU信息
@@ -908,6 +910,7 @@
     // 订单级取消换货：取消该订单所有换货记录
     async function cancelOrderSwap(orderNo) {
         const records = await querySwapRecords([orderNo]);
+        if (records === null) { alert('换货记录查询失败，未执行取消操作，请重试。'); return; }
         if (!records.length) { alert('该订单没有换货记录'); return; }
         const record = records[0]; // 新结构：一订单一条记录
         const items = record.items || [];
@@ -1124,6 +1127,7 @@
         });
         if (!checkedOrderNos.length) { alert('未勾选任何订单'); return; }
         const records = await querySwapRecords(checkedOrderNos);
+        if (records === null) { alert('换货记录查询失败，未执行取消操作，请重试。'); return; }
         if (!records.length) { alert('勾选的订单中没有换货记录'); return; }
         // 新结构：每条记录有 items 数组，展开为逐项处理
         const allTasks = [];
@@ -1177,7 +1181,19 @@
 
     // 页面加载时从云端查询换货记录并注入显示
     let _swapRetryCount = 0;
+    let swapQueryVersion = 0;
+    function showSwapQueryRetry() {
+        const button = document.createElement('button');
+        button.id = 'bs-swap-query-retry';
+        button.type = 'button';
+        button.textContent = '换货记录查询失败，点击重试';
+        button.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:2147483646;background:#9a3412;color:#fff;border:0;border-radius:6px;padding:10px 16px;cursor:pointer;';
+        button.onclick = loadSwapRecordsForPage;
+        document.body.appendChild(button);
+    }
     async function loadSwapRecordsForPage() {
+        const version = ++swapQueryVersion;
+        document.getElementById('bs-swap-query-retry')?.remove();
         const orderSpans = Array.from(document.querySelectorAll('td.odn_el'), cell =>
             cell.querySelector('div.copy_txt_box > div > span')).filter(Boolean);
         const orderNos = [];
@@ -1187,6 +1203,8 @@
                 .filter(no => !isPlatformOrderNo(no)).slice(0, 5).map(no => no.slice(-4)) });
         if (!orderNos.length) return;
         const records = await querySwapRecords(orderNos);
+        if (version !== swapQueryVersion) return;
+        if (records === null) { showSwapQueryRetry(); return; }
         if (!records.length) return;
         let matched = 0;
         // 新结构：每条记录有 items 数组
@@ -1306,10 +1324,18 @@
         let lastOrderListHtml = '';
         const swapObserver = new MutationObserver(() => {
             const orderSpans = document.querySelectorAll('td.odn_el div.copy_txt_box > div > span');
+            if (!orderSpans.length && lastOrderListHtml) {
+                lastOrderListHtml = '';
+                ++swapQueryVersion;
+                clearTimeout(swapDebounceTimer);
+                document.getElementById('bs-swap-query-retry')?.remove();
+            }
             if (orderSpans.length > 0) {
                 const currentFingerprint = Array.from(orderSpans).map(s => s.innerText.trim()).join(',');
                 if (currentFingerprint !== lastOrderListHtml) {
                     lastOrderListHtml = currentFingerprint;
+                    ++swapQueryVersion;
+                    _swapRetryCount = 0;
                     clearTimeout(swapDebounceTimer);
                     swapDebounceTimer = setTimeout(() => {
                         loadSwapRecordsForPage();
