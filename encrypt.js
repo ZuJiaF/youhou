@@ -62,5 +62,22 @@ const dir = path.dirname(resolvedPath);
 const basename = path.basename(resolvedPath);
 const outputPath = path.join(dir, `正式版-${basename}`);
 
+// Bigseller 保留原有手动发行文件，更新入口只分发同一份混淆产物。
+if (resolvedPath === path.join(__dirname, 'Bigseller相关', 'Bigseller助手.txt')) {
+  const updateDir = path.join(__dirname, 'updates');
+  const base = 'https://jushu.online/ZuJiaF/youhou/main/updates/bigseller';
+  const field = key => header.split(/\r?\n/).find(line => line.startsWith('// @' + key + ' '))?.split(/\s+/)[2];
+  const version = field('version');
+  if (!/^\d+\.\d+\.\d+$/.test(version) || field('updateURL') !== base + '.meta.js' ||
+      field('downloadURL') !== base + '.user.js') {
+    throw Error('Bigseller 助手版本号或更新地址不正确');
+  }
+  new (require('node:vm').Script)(outputCode);
+  fs.mkdirSync(updateDir, { recursive: true });
+  fs.writeFileSync(path.join(updateDir, 'bigseller.user.js'), outputCode);
+  fs.writeFileSync(path.join(updateDir, 'bigseller.meta.js'), header + '\n');
+  console.log('请将正式版与 updates 目录一起发布到 main，并核对线上版本 ' + version);
+}
+
 fs.writeFileSync(outputPath, outputCode, 'utf-8');
 console.log(`加密完成: ${outputPath}`);
