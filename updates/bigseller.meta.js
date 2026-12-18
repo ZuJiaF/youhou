@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bigseller助手
 // @namespace    http://tampermonkey.net/
-// @version      0.17.86
+// @version      0.17.87
 // @updateURL    https://jushu.online/ZuJiaF/youhou/main/updates/bigseller.meta.js
 // @downloadURL  https://jushu.online/ZuJiaF/youhou/main/updates/bigseller.user.js
 // @match        *://www.bigseller.pro/web/order/index.htm*
@@ -10,5 +10,5 @@
 // @match        *://www.bigseller.com/web/inventory/warehouseInventory.htm*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
-// @connect      env-00jy671a213o.dev-hz.cloudbasefunction.cn
+// @connect      8.155.133.90
 // ==/UserScript==

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bigseller助手
 // @namespace    http://tampermonkey.net/
-// @version      0.17.86
+// @version      0.17.87
 // @updateURL    https://jushu.online/ZuJiaF/youhou/main/updates/bigseller.meta.js
 // @downloadURL  https://jushu.online/ZuJiaF/youhou/main/updates/bigseller.user.js
 // @match        *://www.bigseller.pro/web/order/index.htm*
@@ -10,7 +10,7 @@
 // @match        *://www.bigseller.com/web/inventory/warehouseInventory.htm*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
-// @connect      env-00jy671a213o.dev-hz.cloudbasefunction.cn
+// @connect      8.155.133.90
 // ==/UserScript==
 
 (function () {
@@ -18,7 +18,7 @@
 
     const STYLE = 'margin-left:6px;padding:2px 8px;border:none;background:#722ed1;color:#fff;border-radius:3px;cursor:pointer;font-size:12px;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,.2);';
 
-    const CLOUD_BASE = 'https://env-00jy671a213o.dev-hz.cloudbasefunction.cn/api/bigsellerSwap';
+    const CLOUD_BASE = 'https://8.155.133.90/api/bigsellerSwap';
     const WH_STORAGE_KEY = 'bigseller_helper_warehouse_id';
 
     // SKU成本价映射表
@@ -205,51 +205,61 @@
             buttons: document.querySelectorAll('.c_order_swap_btn').length });
     }
 
-    // GM_xmlhttpRequest 封装为 Promise
-    function gmFetch(url, data, timeout = 0) {
-        return new Promise((resolve, reject) => {
-            console.log('[Bigseller助手][gmFetch] 发送请求:', url, JSON.stringify(data).substring(0, 200));
+    // 只对换货记录重试。订单换货、换仓操作不重放。
+    function swapRequest(method, data) {
+        const body = JSON.stringify(data);
+        const once = () => new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method: 'POST',
-                url,
-                headers: { 'Content-Type': 'application/json' },
-                data: JSON.stringify(data),
-                ...(timeout ? { timeout, ontimeout: () => reject(Error('查询超时')), onabort: () => reject(Error('查询中断')) } : {}),
-                onload: (resp) => {
-                    if (timeout && (resp.status < 200 || resp.status >= 300)) return reject(Error('请求失败'));
-                    console.log('[Bigseller助手][gmFetch] 响应状态:', resp.status, '内容:', resp.responseText.substring(0, 500));
-                    try { resolve(JSON.parse(resp.responseText)); }
-                    catch (e) { console.error('[Bigseller助手][gmFetch] JSON解析失败:', resp.responseText.substring(0, 200)); reject(e); }
+                url: CLOUD_BASE + '/' + method,
+                anonymous: true,
+                redirect: 'error',
+                headers: { 'Content-Type': 'application/json', 'X-Swap-Client': 'bigseller' },
+                data: body,
+                timeout: 30000,
+                onload: resp => {
+                    try {
+                        if (resp.status !== 200) throw Error('换货记录服务未响应');
+                        const reply = JSON.parse(resp.responseText);
+                        if (!Number.isInteger(reply?.code)) throw Error('返回格式有误');
+                        resolve(reply);
+                    } catch (e) { reject(e); }
                 },
-                onerror: (e) => { console.error('[Bigseller助手][gmFetch] 网络错误:', e); reject(e); }
+                onerror: () => reject(Error('连接河源失败')),
+                ontimeout: () => reject(Error('河源请求超时')),
+                onabort: () => reject(Error('河源请求中断'))
             });
         });
+        return once().catch(() => once()).catch(() => null);
     }
 
-    // 云端操作
     async function saveSwapRecord(record) {
-        console.log('[Bigseller助手][saveSwapRecord] 请求URL:', CLOUD_BASE + '/upsertSwapRecord');
-        console.log('[Bigseller助手][saveSwapRecord] 请求数据:', JSON.stringify(record, null, 2));
-        try {
-            const result = await gmFetch(CLOUD_BASE + '/upsertSwapRecord', record);
-            console.log('[Bigseller助手][saveSwapRecord] 响应结果:', JSON.stringify(result));
-            return result;
-        } catch (e) {
-            console.error('[Bigseller助手][saveSwapRecord] 请求异常:', e.message || e, e);
-            return null;
-        }
+        return swapRequest('upsertSwapRecord', { ...record, _operationId: crypto.randomUUID() });
     }
+
     async function deleteSwapRecord(orderNo, rootSku) {
-        try { return await gmFetch(CLOUD_BASE + '/deleteSwapRecord', { orderNo, rootSku }); }
-        catch (e) { console.log('[Bigseller助手] 删除换货记录失败:', e.message || e); return null; }
+        if (!rootSku) return null;
+        return swapRequest('deleteSwapRecord', { orderNo, rootSku, _operationId: crypto.randomUUID() });
     }
+
     async function querySwapRecords(orderNos) {
-        try {
-            const json = await gmFetch(CLOUD_BASE + '/getSwapRecords', { orderNos }, 20000);
-            swapDebug('记录查询返回', { code: json.code, records: Array.isArray(json.data) ? json.data.length : null });
-            if (json.code === 200 && Array.isArray(json.data)) return json.data;
-        } catch (e) { swapDebug('记录查询异常', { error: e?.name || '请求失败' }); }
-        return null;
+        const result = [];
+        const ids = [...new Set(orderNos)];
+        for (let i = 0; i < ids.length; i += 500) {
+            const json = await swapRequest('getSwapRecords', { orderNos: ids.slice(i, i + 500) });
+            if (json?.code !== 200 || !Array.isArray(json.data)) return null;
+            result.push(...json.data);
+        }
+        return result;
+    }
+
+    async function restoreSwapItem(orderNo, item, warehouseId) {
+        const sku = item.rootSku || item.originalSku;
+        if (!sku) return { success: false, msg: '缺少原商品编号' };
+        const result = await doCancelSwap(orderNo, item.originalSku, item.targetSku, sku, warehouseId);
+        if (!result.success) return result;
+        const reply = await deleteSwapRecord(orderNo, sku);
+        return reply?.code === 200 ? result : { success: false, msg: '商品已恢复，记录清理未确认，请刷新核对，勿重复操作' };
     }
 
     // 通过库存接口查询SKU信息
@@ -719,6 +729,7 @@
             confirmBtn.innerText = '换货中...';
             confirmBtn.disabled = true;
             let success = 0, fail = 0;
+            const unconfirmed = new Set();
             const successItems = []; // 收集成功的换货项，最后统一保存
 
             for (let i = 0; i < tasks.length; i++) {
@@ -809,7 +820,8 @@
                                     }
                                     if (bOk) {
                                         const bItem = { rootSku: oItem.varSku || t.originalSku, originalSku: t.originalSku, targetSku: isSameSku ? t.originalSku : t.targetSku, targetSkuId: '', targetTitle: '', targetImage: '', targetAvailable: '' };
-                                        saveSwapRecord({ orderNo: bo.platformOrderId, orderId: String(bo.id), rootWarehouseId: boWhId, items: [bItem] });
+                                        const saved = await saveSwapRecord({ orderNo: bo.platformOrderId, orderId: String(bo.id), rootWarehouseId: boWhId, items: [bItem] });
+                                        if (saved?.code !== 200) unconfirmed.add(bo.platformOrderId);
                                     }
                                 } catch (e) {}
                                 confirmBtn.innerText = `批量 ${t.originalSku} ${j + 1}/${batchOrders.length}...`;
@@ -825,10 +837,11 @@
             // 统一保存本订单的换货记录
             if (successItems.length) {
                 const saveResult = await saveSwapRecord({ orderNo, orderId: String(orderId), rootWarehouseId: orderWarehouseId, items: successItems });
-                console.log('[Bigseller助手][换货][DEBUG] 统一保存结果:', JSON.stringify(saveResult));
+                if (saveResult?.code !== 200) unconfirmed.add(orderNo);
             }
 
-            alert(`换货完成！成功: ${success}，失败: ${fail}`);
+            const warning = unconfirmed.size ? '\n以下订单的换货记录未确认，请刷新核对，不要重复换货：\n' + [...unconfirmed].join('\n') : '';
+            alert(`换货完成！成功: ${success}，失败: ${fail}${warning}`);
             // 刷新仓库标签显示
             if (success > 0) {
                 const selectedWhId = getWarehouseId();
@@ -920,13 +933,14 @@
         if (!confirm(`确认取消该订单的全部 ${items.length} 条换货？将恢复原SKU映射`)) return;
         let success = 0; const failures = [];
         for (const item of items) {
-            const result = await doCancelSwap(orderNo, item.originalSku, item.targetSku, item.rootSku, record.rootWarehouseId);
+            const result = await restoreSwapItem(orderNo, item, record.rootWarehouseId);
             if (result.success) success++;
             else failures.push(`${item.rootSku}: ${result.msg}`);
         }
-        // 成功后删除整条记录
-        if (success > 0) {
-            await deleteSwapRecord(orderNo);
+        // 仅恢复成功的商品清除记录。
+        if (failures.length) {
+            alert('已恢复 ' + success + ' 项。请刷新核对以下商品：\n' + failures.join('\n'));
+            return;
         }
         // 移除页面上该订单的换货样式，恢复原SKU显示
         const odnSpans = document.querySelectorAll('td.odn_el div.copy_txt_box > div > span');
@@ -991,11 +1005,7 @@
                 }
             });
         }
-        if (failures.length) {
-            alert(`取消完成！成功: ${success}，失败: ${failures.length}\n\n失败详情:\n${failures.join('\n')}`);
-        } else {
-            alert(`取消完成！全部 ${success} 条成功`);
-        }
+        alert(`取消完成！全部 ${success} 条成功`);
     }
 
     // 在页面SKU下方注入换货结果
@@ -1137,18 +1147,17 @@
         if (!allTasks.length) { alert('没有换货项'); return; }
         if (!confirm(`确认批量取消换货？将对 ${allTasks.length} 条换货恢复原SKU映射`)) return;
         let success = 0, fail = 0;
+        const failedOrders = new Set();
         const btn = document.querySelector('.c_batch_cancel_swap_btn');
         const originalText = btn.innerText;
         for (let i = 0; i < allTasks.length; i++) {
             const t = allTasks[i];
             btn.innerText = `批量取消中 ${i + 1}/${allTasks.length}...`; btn.disabled = true;
-            const result = await doCancelSwap(t.orderNo, t.originalSku, t.targetSku, t.rootSku, t.rootWarehouseId);
+            const result = await restoreSwapItem(t.orderNo, t, t.rootWarehouseId);
             if (result.success) { success++; }
-            else { fail++; }
+            else { fail++; failedOrders.add(t.orderNo); }
         }
-        // 删除所有相关记录并恢复原SKU显示
-        const orderNosSet = new Set(records.map(r => r.orderNo));
-        for (const oNo of orderNosSet) { await deleteSwapRecord(oNo); }
+        const orderNosSet = new Set(allTasks.map(t => t.orderNo).filter(no => !failedOrders.has(no)));
         document.querySelectorAll('tr').forEach(row => {
             const oSpan = row.querySelector('td.odn_el div.copy_txt_box > div > span');
             if (oSpan && orderNosSet.has(oSpan.innerText.trim())) {
@@ -1178,7 +1187,8 @@
             }
         });
         btn.innerText = originalText; btn.disabled = false;
-        alert(`批量取消完成！成功: ${success}，失败: ${fail}`);
+        alert(`批量取消完成！成功: ${success}，失败: ${fail}` +
+            (fail ? '\n请刷新核对，勿重复操作：' + [...failedOrders].join('、') : ''));
     }
 
     // 页面加载时从云端查询换货记录并注入显示
