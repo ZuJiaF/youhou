@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         多平台数据采集器
 // @namespace    http://tampermonkey.net/
-// @version      2.7.7
-// @description  采集TikTok和Shopee商品页面的销量、评价数、评分等数据，并通过个人令牌发送到聚树ERP河源服务器
+// @version      2.7.8
+// @description  从聚树 ERP 插件录入链接自动获得采集授权，采集 TikTok 和 Shopee 商品数据
 // @author       聚树ERP
 // @match        https://www.tiktok.com/shop/*/pdp/*
 // @match        https://shopee.co.th/*
@@ -50,20 +50,59 @@ function _getCurrentTikTokProductId() {
     return match ? match[1] : '';
 }
 
-_debug('脚本开始执行, URL: ' + window.location.href);
+_debug('脚本开始执行: ' + location.hostname);
 
 (function() {
     'use strict';
 
     _debug('IIFE 进入');
 
-    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '2.7.7';
+    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '2.7.8';
     const setupUrl = 'https://jushu.zujia.online/downloads/competitor-collector-setup.html';
     const tokenKey = 'erp-collector-personal-token';
-    const validToken = value => typeof value === 'string' && /^sk-[0-9a-f]{48}$/.test(value);
+    const linkBase = 'https://8.155.133.90/api/collector-link';
+    const isSession = value => typeof value === 'string' && /^cl-[a-f0-9]{64}$/.test(value);
+    const validToken = value => isSession(value) || (typeof value === 'string' && /^sk-[0-9a-f]{48}$/.test(value));
 
     if (location.origin === 'https://jushu.zujia.online') {
         if (location.origin + location.pathname !== setupUrl || window.top !== window.self) return;
+        if (location.hash.startsWith('#start=')) {
+            const ticket = location.hash.slice(7);
+            history.replaceState(null, '', setupUrl);
+            const message = text => {
+                const draw = () => {
+                    const main = document.querySelector('main');
+                    if (main) main.textContent = text;
+                };
+                if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', draw, { once: true });
+                else draw();
+            };
+            const failed = () => message('链接已失效或未能连接。请在 ERP 再点一次“插件录入”，打开新链接。');
+            if (!/^[a-f0-9]{64}$/.test(ticket)) return failed();
+            // Replace the previous identity before dispatch. Never fall back to the last employee.
+            const attempt = 'pending-' + crypto.randomUUID();
+            GM_setValue(tokenKey, attempt);
+            message('正在打开采集商品…');
+            try {
+                GM_xmlhttpRequest({
+                    method: 'POST', url: linkBase + '/redeem', anonymous: true, redirect: 'error',
+                    headers: { 'Content-Type': 'application/json' }, timeout: 15000,
+                    data: JSON.stringify({ ticket }), onerror: failed, onabort: failed, ontimeout: failed,
+                    onload(reply) {
+                        try {
+                            const result = JSON.parse(reply.responseText);
+                            const { link, session } = result.data || {};
+                            if (reply.status !== 200 || result.code !== 200 || !isSession(session) ||
+                                !/^https:\/\/(?:www\.tiktok\.com\/shop\/[a-zA-Z-]+\/pdp\/|shopee\.(?:com\.my|co\.th)\/product\/\d+\/)\d+\/?(?:\?region=[a-zA-Z]{2})?$/.test(link) ||
+                                GM_getValue(tokenKey, '') !== attempt) return failed();
+                            GM_setValue(tokenKey, session);
+                            location.replace(link);
+                        } catch { failed(); }
+                    },
+                });
+            } catch { failed(); }
+            return;
+        }
         const configure = () => {
             const form = document.getElementById('collector-token-form');
             if (!form) return;
@@ -71,11 +110,12 @@ _debug('脚本开始执行, URL: ' + window.location.href);
             const status = document.getElementById('collector-status');
             document.getElementById('collector-install-note').hidden = true;
             form.hidden = false;
-            status.textContent = validToken(GM_getValue(tokenKey, '')) ? '此浏览器已配置个人令牌。' : '此浏览器尚未配置个人令牌。';
+            status.textContent = isSession(GM_getValue(tokenKey, '')) ? '使用 ERP 采集链接时无需填写。' :
+                validToken(GM_getValue(tokenKey, '')) ? '此浏览器已配置个人令牌。' : '此浏览器尚未配置个人令牌。';
             form.addEventListener('submit', event => {
                 event.preventDefault();
                 const value = input.value.trim();
-                if (!validToken(value)) {
+                if (!validToken(value) || isSession(value)) {
                     status.textContent = '请粘贴从 ERP 令牌管理复制的完整个人接口令牌。';
                     return;
                 }
@@ -122,7 +162,7 @@ _debug('脚本开始执行, URL: ' + window.location.href);
         }
         return { status: reply.status, responseText: reply.responseText };
     }
-    const identityChanged = '个人令牌已变更，请刷新待采集列表后再操作';
+    const identityChanged = '采集身份已变更，请刷新待采集列表后再操作';
     const personalToken = () => GM_getValue(tokenKey, '');
     function collectorRequest(method, payload, callbacks, token) {
         if (personalToken() !== token) {
@@ -132,7 +172,7 @@ _debug('脚本开始执行, URL: ' + window.location.href);
         if (!collectorMethods.has(method)) throw new Error('未配置的采集方法');
         if (!validToken(token)) {
             callbacks.onload({ status: 401, responseText: JSON.stringify({
-                code: 401, msg: '请在油猴菜单打开“配置或移除 ERP 个人令牌”，保存后刷新页面。没有令牌请联系管理员开通个人令牌权限。'
+                code: 401, msg: '请从 ERP 竞品跟踪点击“插件录入”，在此窗口打开复制的链接，无需配置令牌。'
             }) });
             return;
         }
@@ -152,7 +192,7 @@ _debug('脚本开始执行, URL: ' + window.location.href);
         const timer = setTimeout(timeout, 30000);
         try {
             request = GM_xmlhttpRequest({
-                method: 'POST', url: API_BASE + '/' + method, anonymous: true, redirect: 'error',
+                method: 'POST', url: (isSession(token) ? linkBase : API_BASE) + '/' + method, anonymous: true, redirect: 'error',
                 timeout: 30000, headers: { 'Content-Type': 'application/json', token },
                 data: JSON.stringify(payload),
                 onload: reply => finish(callbacks.onload, collectorReply(reply)),
